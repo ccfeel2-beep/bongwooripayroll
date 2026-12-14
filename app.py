@@ -158,7 +158,7 @@ with tab3:
         with c1:
             new_name = st.text_input("직원 이름")
         with c2:
-            new_wage = st.number_input("시급 (원)", min_value=0, value=10030, step=100)
+            new_wage = st.number_input("시급 (원)", min_value=0, value=13000, step=100)
         
         add_btn = st.form_submit_button("직원 등록")
         if add_btn:
