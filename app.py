@@ -3,10 +3,15 @@ import pandas as pd
 import gspread
 from oauth2client.service_account import ServiceAccountCredentials
 from datetime import datetime, time, date, timedelta
+from decimal import Decimal, ROUND_HALF_UP
 
 # 1. 페이지 설정
 st.set_page_config(page_title="시급제 급여 관리", layout="wide")
 st.title("시급제 근무 기록 및 급여 계산기")
+
+# 사사오입(0.5 이상 반올림) 정수 변환 헬퍼 함수
+def round_half_up(value):
+    return int(Decimal(str(value)).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
 
 # 2. 구글 시트 연결 함수
 @st.cache_resource
@@ -35,16 +40,15 @@ except Exception as e:
     st.error(f"구글 시트를 열 수 없습니다. 시트 이름과 공유 설정을 확인하세요: {e}")
     st.stop()
 
-# 데이터 불러오기 함수 (시트 행 번호 추적을 위해 get_all_values 사용)
+# 데이터 불러오기 함수
 def load_data():
     workers_data = ws_workers.get_all_records()
     df_workers = pd.DataFrame(workers_data) if workers_data else pd.DataFrame(columns=["이름", "시급"])
 
     raw_logs = ws_logs.get_all_values()
     if len(raw_logs) > 1:
-        # 6열(F열: 지급여부)까지 안전하게 맞추기
         rows = []
-        for idx, r in enumerate(raw_logs[1:], start=2): # 실제 구글 시트 행 번호(2행부터) 저장
+        for idx, r in enumerate(raw_logs[1:], start=2):
             padded = r + [""] * (6 - len(r))
             status = padded[5].strip() if padded[5].strip() else "미지급"
             rows.append({
@@ -80,7 +84,6 @@ def time_selector(label_prefix, default_hour=9):
     else:
         m = int(m_choice)
 
-    # 24시일 경우 분은 00으로 강제 고정
     if h == 24 and m > 0:
         st.caption("※ 24시는 24:00(자정)으로 자동 계산됩니다.")
         m = 0
@@ -165,6 +168,9 @@ with tab2:
             worker_filter_options = ["전체 직원"] + df_workers["이름"].tolist()
             selected_filter_worker = st.selectbox("정산 대상 선택", worker_filter_options)
 
+        # 3.3% 세금 공제 체크박스
+        deduct_tax = st.checkbox("3.3% 제외 (사업소득세 공제 후 반올림 계산)", value=False)
+
         # 날짜 필터링
         df_logs["날짜_dt"] = pd.to_datetime(df_logs["날짜"]).dt.date
         mask = (df_logs["날짜_dt"] >= start_date) & (df_logs["날짜_dt"] <= end_date)
@@ -176,21 +182,18 @@ with tab2:
         if period_logs.empty:
             st.warning("선택한 조건에 해당하는 근무 기록이 없습니다.")
         else:
-            # 이미 지급 완료된 내역과 미지급 내역 분리
             paid_logs = period_logs[period_logs["지급여부"] != "미지급"].copy()
             unpaid_logs = period_logs[period_logs["지급여부"] == "미지급"].copy()
 
-            # 이미 지급된 기록이 있을 경우 경고 메시지 출력
             if not paid_logs.empty:
                 paid_dates_str = ", ".join(sorted(paid_logs["날짜"].unique()))
                 st.warning(
-                    f"⚠️ 선택한 기간 중 **이미 지급 완료된 기록 {len(paid_logs)}건({paid_dates_str})은 합계에서 자동 제외**되었습니다."
+                    f"선택한 기간 중 **이미 지급 완료된 기록 {len(paid_logs)}건({paid_dates_str})은 합계에서 자동 제외**되었습니다."
                 )
 
             if unpaid_logs.empty:
                 st.info("선택한 기간의 모든 근무 내역은 이미 급여 지급이 완료되었습니다.")
             else:
-                # 미지급 내역만 합산
                 unpaid_logs["근무시간"] = pd.to_numeric(unpaid_logs["근무시간"])
                 df_workers["시급"] = pd.to_numeric(df_workers["시급"])
 
@@ -199,24 +202,43 @@ with tab2:
 
                 result = pd.merge(summary, df_workers, on="이름", how="left")
                 result["시급"] = result["시급"].fillna(0)
-                result["지급할_급여(원)"] = (result["총_근무시간"] * result["시급"]).round(0).astype(int)
+                result["세전_급여"] = (result["총_근무시간"] * result["시급"]).apply(round_half_up)
 
-                display_df = result.copy()
-                display_df["시급"] = display_df["시급"].apply(lambda x: f"{int(x):,}원")
-                display_df["지급할_급여(원)"] = display_df["지급할_급여(원)"].apply(lambda x: f"{x:,}원")
+                if deduct_tax:
+                    result["실지급액"] = (result["세전_급여"] * Decimal("0.967")).apply(round_half_up)
+                    result["공제액(3.3%)"] = result["세전_급여"] - result["실지급액"]
 
-                st.dataframe(display_df, use_container_width=True, hide_index=True)
+                    display_df = result[["이름", "총_근무시간", "시급", "세전_급여", "공제액(3.3%)", "실지급액"]].copy()
+                    display_df["시급"] = display_df["시급"].apply(lambda x: f"{int(x):,}원")
+                    display_df["세전_급여"] = display_df["세전_급여"].apply(lambda x: f"{x:,}원")
+                    display_df["공제액(3.3%)"] = display_df["공제액(3.3%)"].apply(lambda x: f"-{x:,}원")
+                    display_df["실지급액(원)"] = display_df["실지급액"].apply(lambda x: f"{x:,}원")
+                    display_df.drop(columns=["실지급액"], inplace=True)
 
-                total_payout = result["지급할_급여(원)"].sum()
-                st.metric(label="미지급분 총 지급 합계", value=f"{total_payout:,}원")
+                    st.dataframe(display_df, use_container_width=True, hide_index=True)
+
+                    total_payout = int(result["실지급액"].sum())
+                    st.metric(label="미지급분 총 실지급 합계 (3.3% 제외)", value=f"{total_payout:,}원")
+                else:
+                    display_df = result[["이름", "총_근무시간", "시급", "세전_급여"]].copy()
+                    display_df["시급"] = display_df["시급"].apply(lambda x: f"{int(x):,}원")
+                    display_df["지급할_급여(원)"] = display_df["세전_급여"].apply(lambda x: f"{x:,}원")
+                    display_df.drop(columns=["세전_급여"], inplace=True)
+
+                    st.dataframe(display_df, use_container_width=True, hide_index=True)
+
+                    total_payout = int(result["세전_급여"].sum())
+                    st.metric(label="미지급분 총 지급 합계", value=f"{total_payout:,}원")
 
                 # 지급 완료 처리 버튼
                 st.write("")
-                if st.button("✅ 위 내역 급여 지급 완료 처리하기", type="primary"):
+                if st.button("위 내역 급여 지급 완료 처리하기", type="primary"):
                     today_str = date.today().strftime("%Y-%m-%d")
-                    status_text = f"지급완료({today_str})"
+                    if deduct_tax:
+                        status_text = f"지급(사업소득세 제외) - {today_str}"
+                    else:
+                        status_text = f"지급(세전) - {today_str}"
                     
-                    # 구글 시트의 해당 행 F열(6열) 일괄 업데이트
                     cells_to_update = []
                     for row_num in unpaid_logs["시트행"].tolist():
                         cells_to_update.append(gspread.Cell(row=int(row_num), col=6, value=status_text))
