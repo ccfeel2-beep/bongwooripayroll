@@ -235,7 +235,7 @@ with tab2:
                 if st.button("위 내역 급여 지급 완료 처리하기", type="primary"):
                     today_str = date.today().strftime("%Y-%m-%d")
                     if deduct_tax:
-                        status_text = f"지급(사업소득세 제외) - {today_str}"
+                        status_text = f"지급(사업소득세 공제) - {today_str}"
                     else:
                         status_text = f"지급(세전) - {today_str}"
                     
